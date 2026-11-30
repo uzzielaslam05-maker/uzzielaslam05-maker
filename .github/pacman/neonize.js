@@ -1,9 +1,10 @@
 #!/usr/bin/env node
-// Restyles the SVG made by abozanona/pacman-contribution-graph into a neon arcade cabinet:
+// Restyles SVGs from abozanona/pacman-contribution-graph into a neon arcade cabinet.
+// Supports: pacman, breakout, galaga (auto-detected from the SVG itself).
 //  - pixel-art HUD (drawn as shapes, so it never depends on installed fonts)
-//  - a live score that counts up as Pac-Man eats your real contribution pellets
-//  - round glowing pellets, neon maze, light-sweep frame, starfield, scanlines
-// Usage: node neonize.js <input.svg> <output.svg>
+//  - a live score that counts up as the game eats / breaks / shoots your real contributions
+//  - glowing neon colours, light-sweep frame, starfield, scanlines
+// Usage: node neonize.js <input.svg> <output.svg> [palette name or number]
 const fs = require('fs');
 
 const [, , input, output] = process.argv;
@@ -14,30 +15,83 @@ if (!input || !output) {
 
 const src = fs.readFileSync(input, 'utf8');
 const head = src.match(/<svg\b[^>]*\bwidth="(\d+(?:\.\d+)?)"[^>]*\bheight="(\d+(?:\.\d+)?)"[^>]*>/);
-if (!head || !src.includes('id="pacman"') || !src.trimEnd().endsWith('</svg>')) {
-  console.error('Input does not look like a pacman-contribution-graph SVG; leaving it untouched.');
+const gameMatch = src.match(/Generated with ([a-z-]+)-contribution-graph/);
+const game = gameMatch ? gameMatch[1] : null;
+if (!head || !src.trimEnd().endsWith('</svg>') || !['pacman', 'breakout', 'galaga'].includes(game)) {
+  console.error(`Unsupported or unrecognised SVG (game: ${game}); leaving it untouched.`);
   process.exit(1);
 }
 const W = Number(head[1]);
 const H = Number(head[2]);
-const durMatch = src.match(/\bdur="(\d+)ms"/);
-const DUR = durMatch ? Number(durMatch[1]) : 0;
+// Loop length = the longest animation duration in the file.
+const DUR = Math.max(0, ...[...src.matchAll(/\bdur="(\d+)ms"/g)].map((m) => Number(m[1])));
 
-// ---------------------------------------------------------------- pellets eaten over time
-// Every contribution cell flips from a level colour to the empty colour at the moment
-// Pac-Man eats it. Read those moments from the original, before any recolouring.
-const EMPTY = '#161b22';
-const eatTimes = [];
-for (const m of src.matchAll(/<rect id="c-\d+-\d+"[^>]*>\s*<animate[^>]*?values="([^"]*)"[^>]*?keyTimes="([^"]*)"/g)) {
+// ---------------------------------------------------------------- themes
+const THEMES = {
+  pacman: {
+    sweep: ['#00e5ff', '#b13cff'], aura: '#3a1f9e', accent: '#ffe600', ready: 'READY!', level: 'LEVEL 01',
+    colors: { '#161b22': '#171355', '#0e4429': '#2a33b8', '#006d32': '#3f5bff', '#26a641': '#00c2ff', '#39d353': '#9bf9ff', '#8b949e': '#8f95ff', '#ffffff': '#7d96ff' },
+  },
+  breakout: {
+    sweep: ['#ff2bd6', '#ffb347'], aura: '#7a1f6e', accent: '#ff9a4d', ready: 'BREAK OUT!', level: 'STAGE 01',
+    colors: { '#161b22': '#1a1038', '#0e4429': '#6a2bb8', '#006d32': '#d81b9b', '#26a641': '#ff6a3d', '#39d353': '#ffd84a', '#8b949e': '#c9a6ff', '#aaaaaa': '#c9a6ff' },
+  },
+  galaga: {
+    sweep: ['#00ffa3', '#00b3ff'], aura: '#0a4f5c', accent: '#7dffcf', ready: 'FIGHTER READY', level: 'STAGE 01',
+    colors: { '#0e4429': '#16507c', '#006d32': '#1e88e5', '#26a641': '#26e0c2', '#39d353': '#b6ff7a', '#8b949e': '#8fe9ff', '#aaaaaa': '#8fe9ff' },
+  },
+};
+
+// Pac-Man gets a random neon palette on every run (pass a name/number as argv[4] or
+// NEON_PALETTE to force one, handy for testing).
+const PALETTES = [
+  { name: 'Cyber Blue', sweep: ['#00e5ff', '#b13cff'], aura: '#3a1f9e', empty: '#171355', ramp: ['#2a33b8', '#3f5bff', '#00c2ff', '#9bf9ff'], wall: '#7d96ff', label: '#8f95ff' },
+  { name: 'Hot Magenta', sweep: ['#ff2bd6', '#7a3cff'], aura: '#7a1f6e', empty: '#2a0f45', ramp: ['#7b2aa8', '#c026d3', '#ff4fd8', '#ffc2f2'], wall: '#ff7be5', label: '#e59bff' },
+  { name: 'Matrix Green', sweep: ['#00ff9d', '#00b3ff'], aura: '#0a5c3a', empty: '#0b2a2e', ramp: ['#0f6b4a', '#12a36b', '#2bff9a', '#b8ffd9'], wall: '#3dffb0', label: '#8fffd0' },
+  { name: 'Sunset Orange', sweep: ['#ff7a18', '#ff2e63'], aura: '#7a2a0a', empty: '#2e1414', ramp: ['#8a2f12', '#d9480f', '#ff8a2b', '#ffd27a'], wall: '#ff9a4d', label: '#ffb38f' },
+  { name: 'Purple Haze', sweep: ['#b13cff', '#00e5ff'], aura: '#3b1a7a', empty: '#1d1048', ramp: ['#4b2a9e', '#7c4dff', '#b388ff', '#e6d6ff'], wall: '#a78bfa', label: '#c4b5fd' },
+  { name: 'Crimson Fire', sweep: ['#ff2e4d', '#ff9a3c'], aura: '#7a0f24', empty: '#2a0f1c', ramp: ['#8a1230', '#d6234a', '#ff5470', '#ffc0cb'], wall: '#ff6b85', label: '#ff9fb2' },
+  { name: 'Arctic Mint', sweep: ['#7df9ff', '#5eead4'], aura: '#0d4f5c', empty: '#0c2a3a', ramp: ['#14606e', '#1fa6b8', '#5eead4', '#d5fff7'], wall: '#8ff3ff', label: '#a5f3fc' },
+];
+function pickPalette() {
+  const want = process.argv[4] || process.env.NEON_PALETTE;
+  if (want !== undefined && want !== '') {
+    const byIndex = PALETTES[Number(want)];
+    const byName = PALETTES.find((p) => p.name.toLowerCase() === String(want).toLowerCase());
+    if (byIndex || byName) return byIndex || byName;
+  }
+  return PALETTES[Math.floor(Math.random() * PALETTES.length)];
+}
+
+let palette = null;
+if (game === 'pacman') {
+  palette = pickPalette();
+  const r = palette.ramp;
+  THEMES.pacman = {
+    ...THEMES.pacman,
+    sweep: palette.sweep,
+    aura: palette.aura,
+    label: palette.label,
+    colors: { '#161b22': palette.empty, '#0e4429': r[0], '#006d32': r[1], '#26a641': r[2], '#39d353': r[3], '#8b949e': palette.label, '#ffffff': palette.wall },
+  };
+}
+const T = { label: '#8f95ff', ...THEMES[game] };
+
+// ---------------------------------------------------------------- score events
+// Each contribution cell animates its fill through colour levels down to "empty".
+// Every drop is one hit (pellet eaten / brick broken / enemy shot): +10 points.
+const isEmpty = (v) => v === '#161b22' || v === 'transparent';
+const hitTimes = [];
+for (const m of src.matchAll(/<rect\b[^>]*\bwidth="20"[^>]*>\s*<animate[^>]*?attributeName="fill"[^>]*?values="([^"]*)"[^>]*?keyTimes="([^"]*)"/g)) {
   const vals = m[1].split(';').map((v) => v.trim().toLowerCase());
   const kts = m[2].split(';').map(Number);
-  if (vals.length !== kts.length || vals.length < 2) continue;
+  if (vals.length !== kts.length) continue;
   for (let i = 1; i < vals.length; i++) {
-    if (vals[i] === EMPTY && vals[i - 1] !== EMPTY) { eatTimes.push(kts[i]); break; }
+    if (!isEmpty(vals[i - 1]) && vals[i] !== vals[i - 1]) hitTimes.push(kts[i]);
   }
 }
-eatTimes.sort((a, b) => a - b);
-const POINTS = 10; // score per pellet, like the arcade original
+hitTimes.sort((a, b) => a - b);
+const POINTS = 10;
 
 // ---------------------------------------------------------------- pixel font (5x7)
 const FONT = {
@@ -46,18 +100,22 @@ const FONT = {
   '4': '00010 00110 01010 10010 11111 00010 00010', '5': '11111 10000 11110 00001 00001 10001 01110',
   '6': '00110 01000 10000 11110 10001 10001 01110', '7': '11111 00001 00010 00100 01000 01000 01000',
   '8': '01110 10001 10001 01110 10001 10001 01110', '9': '01110 10001 10001 01111 00001 00010 01100',
-  A: '01110 10001 10001 11111 10001 10001 10001', C: '01110 10001 10000 10000 10000 10001 01110',
-  D: '11110 10001 10001 10001 10001 10001 11110', E: '11111 10000 10000 11110 10000 10000 11111',
+  A: '01110 10001 10001 11111 10001 10001 10001', B: '11110 10001 10001 11110 10001 10001 11110',
+  C: '01110 10001 10000 10000 10000 10001 01110', D: '11110 10001 10001 10001 10001 10001 11110',
+  E: '11111 10000 10000 11110 10000 10000 11111', F: '11111 10000 10000 11110 10000 10000 10000',
   G: '01110 10001 10000 10111 10001 10001 01111', H: '10001 10001 10001 11111 10001 10001 10001',
-  I: '01110 00100 00100 00100 00100 00100 01110', L: '10000 10000 10000 10000 10000 10000 11111',
+  I: '01110 00100 00100 00100 00100 00100 01110', J: '00111 00010 00010 00010 00010 10010 01100',
+  K: '10001 10010 10100 11000 10100 10010 10001', L: '10000 10000 10000 10000 10000 10000 11111',
+  M: '10001 11011 10101 10101 10001 10001 10001', N: '10001 11001 10101 10011 10001 10001 10001',
   O: '01110 10001 10001 10001 10001 10001 01110', P: '11110 10001 10001 11110 10000 10000 10000',
-  R: '11110 10001 10001 11110 10100 10010 10001', S: '01111 10000 10000 01110 00001 00001 11110',
-  T: '11111 00100 00100 00100 00100 00100 00100', U: '10001 10001 10001 10001 10001 10001 01110',
-  V: '10001 10001 10001 10001 10001 01010 00100', Y: '10001 10001 01010 00100 00100 00100 00100',
+  Q: '01110 10001 10001 10001 10101 10010 01101', R: '11110 10001 10001 11110 10100 10010 10001',
+  S: '01111 10000 10000 01110 00001 00001 11110', T: '11111 00100 00100 00100 00100 00100 00100',
+  U: '10001 10001 10001 10001 10001 10001 01110', V: '10001 10001 10001 10001 10001 01010 00100',
+  W: '10001 10001 10001 10101 10101 11011 10001', X: '10001 10001 01010 00100 01010 10001 10001',
+  Y: '10001 10001 01010 00100 00100 00100 00100', Z: '11111 00001 00010 00100 01000 10000 11111',
   '!': '00100 00100 00100 00100 00100 00000 00100', ' ': '00000 00000 00000 00000 00000 00000 00000',
 };
 
-// Path data for a string at (0,0); returns { d, w }.
 function pixelPath(text, s) {
   let d = '';
   let x0 = 0;
@@ -77,66 +135,86 @@ function pixelPath(text, s) {
   return { d, w: x0 - s };
 }
 
-function pixelText(text, x, y, s, fill, anchor = 'start', extra = '') {
+function pixelText(text, x, y, s, fill, anchor = 'start') {
   const { d, w } = pixelPath(text, s);
   const ox = anchor === 'middle' ? x - w / 2 : anchor === 'end' ? x - w : x;
-  return `<path transform="translate(${ox},${y})" d="${d}" fill="${fill}" shape-rendering="crispEdges"${extra}/>`;
+  return `<path transform="translate(${ox},${y})" d="${d}" fill="${fill}" shape-rendering="crispEdges"/>`;
 }
 
 // ---------------------------------------------------------------- restyle the original
 let inner = src.slice(head.index + head[0].length, src.lastIndexOf('</svg>'));
 inner = inner.replace(/<rect width="100%" height="100%" fill="#[0-9a-fA-F]{6}"\s*\/>/, '');
+inner = inner.replace(/<desc>[\s\S]*?<\/desc>/, '');
 
-// Round pellets instead of square blocks (20px cell -> 14px dot).
+// Cell shapes: pacman gets round pellets, breakout/galaga get slightly inset tiles.
 inner = inner.replace(
-  /<rect id="(c-\d+-\d+)" x="(-?[\d.]+)" y="(-?[\d.]+)" width="20" height="20" rx="5"/g,
-  (_, id, x, y) => `<rect id="${id}" x="${Number(x) + 3}" y="${Number(y) + 3}" width="14" height="14" rx="7"`,
+  /<rect( id="c-\d+-\d+")? x="(-?[\d.]+)" y="(-?[\d.]+)" width="20" height="20" rx="\d+"/g,
+  (_, id, x, y) => (game === 'pacman'
+    ? `<rect${id || ''} x="${Number(x) + 3}" y="${Number(y) + 3}" width="14" height="14" rx="7"`
+    : `<rect${id || ''} x="${Number(x) + 1}" y="${Number(y) + 1}" width="18" height="18" rx="4"`),
 );
 
-const COLORS = {
-  '#161b22': '#171355', // empty
-  '#0e4429': '#2a33b8', // level 1
-  '#006d32': '#3f5bff', // level 2
-  '#26a641': '#00c2ff', // level 3
-  '#39d353': '#9bf9ff', // level 4
-  '#8b949e': '#8f95ff', // month labels
-  '#ffffff': '#7d96ff', // maze walls
-};
-inner = inner.replace(/#[0-9a-fA-F]{6}\b/g, (c) => COLORS[c.toLowerCase()] || c);
-
-// One glow filter over the whole maze (a single group is far cheaper than per-wall filters).
-const wallRe = /<rect id="w[hv]-[^>]*><\/rect>/g;
-const walls = [...inner.matchAll(wallRe)];
-if (walls.length) {
-  const a = walls[0].index;
-  const last = walls[walls.length - 1];
-  const b = last.index + last[0].length;
-  if (inner.slice(a, b).replace(wallRe, '').replace(/\s+/g, '') === '') {
-    inner = `${inner.slice(0, a)}<g filter="url(#neonBlue)">${inner.slice(a, b)}</g>${inner.slice(b)}`;
-  }
-}
-inner = inner.replace('<path id="pacman"', '<path id="pacman" filter="url(#glowYellow)"');
+inner = inner.replace(/#[0-9a-fA-F]{6}\b/g, (c) => T.colors[c.toLowerCase()] || c);
 inner = inner.replace(/<text /g, '<text font-family="ui-monospace,Menlo,Consolas,monospace" ');
+
+if (game === 'pacman') {
+  // One glow filter over the whole maze (a single group is far cheaper than per-wall filters).
+  const wallRe = /<rect id="w[hv]-[^>]*><\/rect>/g;
+  const walls = [...inner.matchAll(wallRe)];
+  if (walls.length) {
+    const a = walls[0].index;
+    const last = walls[walls.length - 1];
+    const b = last.index + last[0].length;
+    if (inner.slice(a, b).replace(wallRe, '').replace(/\s+/g, '') === '') {
+      inner = `${inner.slice(0, a)}<g filter="url(#neonBlue)">${inner.slice(a, b)}</g>${inner.slice(b)}`;
+    }
+  }
+  inner = inner.replace('<path id="pacman"', '<path id="pacman" filter="url(#glowSoft)"');
+}
+
+if (game === 'breakout') {
+  inner = inner.replace(/<rect id="paddle"([^>]*?)fill="#[0-9a-fA-F]{6}"/, '<rect id="paddle"$1fill="url(#paddleGrad)" filter="url(#glowSoft)"');
+  inner = inner.replace(/<circle id="ball"([^>]*?)fill="#[0-9a-fA-F]{6}" stroke="#[0-9a-fA-F]{6}"/, '<circle id="ball"$1fill="#ffffff" stroke="#7df9ff" filter="url(#glowSoft)"');
+}
+
+if (game === 'galaga') {
+  // The action embeds the same two sprites hundreds of times (~1 MB). Define each once and <use> it.
+  const sprites = new Map();
+  inner = inner.replace(/<image\b([^>]*)>([\s\S]*?)<\/image>/g, (whole, attrs, kids) => {
+    const href = attrs.match(/\bhref="(data:[^"]+)"/);
+    const w = attrs.match(/\bwidth="([\d.]+)"/);
+    const h = attrs.match(/\bheight="([\d.]+)"/);
+    if (!href || !w || !h) return whole;
+    const key = `${href[1]}|${w[1]}|${h[1]}`;
+    if (!sprites.has(key)) sprites.set(key, { id: `spr${sprites.size}`, uri: href[1], w: w[1], h: h[1] });
+    const sp = sprites.get(key);
+    const rest = attrs.replace(/\bhref="[^"]*"/, '').replace(/\bpreserveAspectRatio="[^"]*"/, '');
+    return `<use${rest} href="#${sp.id}">${kids}</use>`;
+  });
+  const defs = [...sprites.values()]
+    .map((sp) => `<symbol id="${sp.id}" viewBox="0 0 ${sp.w} ${sp.h}"><image width="${sp.w}" height="${sp.h}" href="${sp.uri}"/></symbol>`)
+    .join('');
+  inner = `<defs>${defs}</defs>${inner}`;
+}
 
 // ---------------------------------------------------------------- layout
 const PX = 24, TOP = 70, BOT = 50;
 const NW = W + PX * 2;
 const NH = H + TOP + BOT;
-const blink = '<animate attributeName="opacity" values="1;0" keyTimes="0;0.5" dur="1.2s" calcMode="discrete" repeatCount="indefinite"/>';
+const blinkAnim = '<animate attributeName="opacity" values="1;0" keyTimes="0;0.5" dur="1.2s" calcMode="discrete" repeatCount="indefinite"/>';
 
 // ---------------------------------------------------------------- live score
 const DIGITS = 6;
-const S = 3; // pixel size for the score
+const S = 3;
 const ADV = 6 * S;
 const scoreW = DIGITS * ADV - S;
-const total = eatTimes.length * POINTS;
-const pad = (n) => String(n).padStart(DIGITS, '0');
+const total = hitTimes.length * POINTS;
+const pad = (n) => String(n).padStart(DIGITS, '0').slice(-DIGITS);
 
-// Cumulative score at each distinct eat time.
-const steps = []; // [time, score]
+const steps = [];
 {
   let score = 0;
-  for (const t of eatTimes) {
+  for (const t of hitTimes) {
     score += POINTS;
     if (steps.length && steps[steps.length - 1][0] === t) steps[steps.length - 1][1] = score;
     else steps.push([t, score]);
@@ -186,29 +264,43 @@ for (let i = 0; i < 46; i++) {
     + `<animate attributeName="opacity" values="0.15;0.85;0.15" dur="${dur}s" begin="-${(rnd() * 4).toFixed(1)}s" repeatCount="indefinite"/></circle>`;
 }
 
-// ---------------------------------------------------------------- lives icons
-const R = 7;
-const c30 = (R * Math.cos(Math.PI / 6)).toFixed(2);
-const s30 = (R * Math.sin(Math.PI / 6)).toFixed(2);
-const life = (cx, cy) => `<path d="M${cx} ${cy}L${cx + Number(c30)} ${cy + Number(s30)}A${R} ${R} 0 1 1 ${cx + Number(c30)} ${cy - Number(s30)}Z" fill="#ffe600"/>`;
+// ---------------------------------------------------------------- lives icons (per game)
 const botY = H + TOP + BOT / 2 - 1;
+function lives() {
+  let out = '';
+  for (let i = 0; i < 3; i++) {
+    const cx = PX + 8 + i * 20;
+    if (game === 'pacman') {
+      const R = 7, c = (R * Math.cos(Math.PI / 6)).toFixed(2), s = (R * Math.sin(Math.PI / 6)).toFixed(2);
+      out += `<path d="M${cx} ${botY}L${cx + Number(c)} ${botY + Number(s)}A${R} ${R} 0 1 1 ${cx + Number(c)} ${botY - Number(s)}Z" fill="#ffe600"/>`;
+    } else if (game === 'breakout') {
+      out += `<rect x="${cx - 8}" y="${botY - 2.5}" width="16" height="5" rx="2.5" fill="url(#paddleGrad)"/>`;
+    } else {
+      out += `<path d="M${cx} ${botY - 8}L${cx + 6} ${botY + 6}L${cx} ${botY + 3}L${cx - 6} ${botY + 6}Z" fill="#dfe7ff"/><rect x="${cx - 1}" y="${botY - 2}" width="2" height="5" fill="#ff4d4d"/>`;
+    }
+  }
+  return out;
+}
 
 const out = `<svg xmlns="http://www.w3.org/2000/svg" width="${NW}" height="${NH}" viewBox="0 0 ${NW} ${NH}">
-<title>Pac-Man eating my GitHub contributions</title>
+<title>${game} playing on my GitHub contributions</title>
 <defs>
   ${glyphDefs}
   <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
     <stop offset="0" stop-color="#0b0730"/><stop offset="0.55" stop-color="#05021a"/><stop offset="1" stop-color="#03010d"/>
   </linearGradient>
   <radialGradient id="aura" cx="50%" cy="52%" r="60%">
-    <stop offset="0" stop-color="#3a1f9e" stop-opacity="0.38"/><stop offset="1" stop-color="#3a1f9e" stop-opacity="0"/>
+    <stop offset="0" stop-color="${T.aura}" stop-opacity="0.4"/><stop offset="1" stop-color="${T.aura}" stop-opacity="0"/>
   </radialGradient>
   <radialGradient id="vig" cx="50%" cy="50%" r="75%">
     <stop offset="0.55" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity="0.55"/>
   </radialGradient>
   <linearGradient id="sweep" gradientUnits="userSpaceOnUse" x1="0" y1="0" x2="${NW}" y2="0" spreadMethod="repeat">
-    <stop offset="0" stop-color="#00e5ff"/><stop offset="0.5" stop-color="#b13cff"/><stop offset="1" stop-color="#00e5ff"/>
+    <stop offset="0" stop-color="${T.sweep[0]}"/><stop offset="0.5" stop-color="${T.sweep[1]}"/><stop offset="1" stop-color="${T.sweep[0]}"/>
     <animateTransform attributeName="gradientTransform" type="translate" from="0 0" to="${NW} 0" dur="7s" repeatCount="indefinite"/>
+  </linearGradient>
+  <linearGradient id="paddleGrad" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0" stop-color="#00e5ff"/><stop offset="1" stop-color="#b13cff"/>
   </linearGradient>
   <pattern id="scan" width="4" height="4" patternUnits="userSpaceOnUse">
     <rect width="4" height="1" y="3" fill="#000" opacity="0.30"/>
@@ -217,7 +309,7 @@ const out = `<svg xmlns="http://www.w3.org/2000/svg" width="${NW}" height="${NH}
     <feGaussianBlur in="SourceGraphic" stdDeviation="2.6" result="b"/>
     <feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
   </filter>
-  <filter id="glowYellow" x="-60%" y="-60%" width="220%" height="220%">
+  <filter id="glowSoft" x="-60%" y="-60%" width="220%" height="220%">
     <feGaussianBlur in="SourceGraphic" stdDeviation="3" result="b"/>
     <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
   </filter>
@@ -230,20 +322,20 @@ const out = `<svg xmlns="http://www.w3.org/2000/svg" width="${NW}" height="${NH}
 <rect width="${NW}" height="${NH}" rx="20" fill="url(#aura)"/>
 ${stars}
 <rect x="2" y="2" width="${NW - 4}" height="${NH - 4}" rx="18" fill="none" stroke="url(#sweep)" stroke-width="2.5" filter="url(#neonBlue)"/>
-<rect x="10" y="10" width="${NW - 20}" height="${NH - 20}" rx="12" fill="none" stroke="#2a33b8" stroke-width="1" opacity="0.7"/>
+<rect x="10" y="10" width="${NW - 20}" height="${NH - 20}" rx="12" fill="none" stroke="${T.sweep[0]}" stroke-width="1" opacity="0.35"/>
 <g filter="url(#glowText)">
-  <g>${pixelText('1UP', PX, 14, 2, '#ff3b3b')}<animate attributeName="opacity" values="1;0" keyTimes="0;0.5" dur="1.2s" calcMode="discrete" repeatCount="indefinite"/></g>
+  <g>${pixelText('1UP', PX, 14, 2, '#ff3b3b')}${blinkAnim}</g>
   ${pixelText('HIGH SCORE', NW / 2, 14, 2, '#ffffff', 'middle')}
-  ${pixelText('CREDIT 01', NW - PX, 14, 2, '#8f95ff', 'end')}
+  ${pixelText('CREDIT 01', NW - PX, 14, 2, T.label, 'end')}
   ${scoreDigits(PX, 38, '#ffffff')}
   ${pixelText(pad(total), NW / 2 - scoreW / 2, 38, S, '#ffe600')}
 </g>
-<rect x="${PX - 8}" y="${TOP - 8}" width="${W + 16}" height="${H + 16}" rx="12" fill="#04011a" fill-opacity="0.6" stroke="#2a33b8" stroke-opacity="0.55"/>
+<rect x="${PX - 8}" y="${TOP - 8}" width="${W + 16}" height="${H + 16}" rx="12" fill="#04011a" fill-opacity="0.6" stroke="${T.sweep[0]}" stroke-opacity="0.35"/>
 <g transform="translate(${PX},${TOP})">${inner}</g>
-${life(PX + 8, botY)}${life(PX + 28, botY)}${life(PX + 48, botY)}
+${lives()}
 <g filter="url(#glowText)">
-  <g>${pixelText('READY!', NW / 2, botY - 10, 3, '#ffe600', 'middle')}${blink}</g>
-  ${pixelText('LEVEL 01', NW - PX, botY - 7, 2, '#8f95ff', 'end')}
+  <g>${pixelText(T.ready, NW / 2, botY - 10, 3, T.accent, 'middle')}${blinkAnim}</g>
+  ${pixelText(T.level, NW - PX, botY - 7, 2, T.label, 'end')}
 </g>
 <rect width="${NW}" height="${NH}" rx="20" fill="url(#scan)" pointer-events="none"/>
 <rect width="${NW}" height="${NH}" rx="20" fill="url(#vig)" pointer-events="none"/>
@@ -251,4 +343,4 @@ ${life(PX + 8, botY)}${life(PX + 28, botY)}${life(PX + 48, botY)}
 `;
 
 fs.writeFileSync(output, out);
-console.log(`neon SVG written: ${output} (${NW}x${NH}, ${(out.length / 1024).toFixed(0)} KB, ${eatTimes.length} pellets, final score ${total})`);
+console.log(`${game}${palette ? ` [${palette.name}]` : ''}: ${output} (${NW}x${NH}, ${(out.length / 1024).toFixed(0)} KB, ${hitTimes.length} hits, final score ${total})`);

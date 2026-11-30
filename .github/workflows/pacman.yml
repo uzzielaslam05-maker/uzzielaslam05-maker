@@ -2,7 +2,7 @@ name: Generate Pac-Man Graph
 
 on:
   schedule:
-    - cron: "0 */12 * * *"   # refresh twice a day
+    - cron: "0 */6 * * *"    # refresh every 6 hours (new random neon colours each time)
   workflow_dispatch:          # lets you run it manually from the Actions tab
   push:
     paths:
@@ -23,18 +23,23 @@ jobs:
         with:
           node-version: 20
 
-      # Plays Pac-Man across your contribution graph and writes SVGs into ./dist
+      # Plays Pac-Man on your contribution graph and writes SVGs into ./dist
       - name: Generate Pac-Man contribution graph
         uses: abozanona/pacman-contribution-graph@main
         with:
           github_user_name: ${{ github.repository_owner }}
           games: "pacman"
 
-      # Restyle into the neon arcade look. If this ever fails, the plain
-      # SVGs are still published, so your profile never breaks.
+      # Restyle into the neon arcade look with a random colour palette. If it fails,
+      # the plain SVG is published under the same name, so your profile never breaks.
       - name: Neon arcade restyle
         continue-on-error: true
-        run: node .github/pacman/neonize.js dist/pacman-contribution-graph-dark.svg dist/pacman-neon.svg
+        run: |
+          for g in pacman; do
+            node .github/pacman/neonize.js "dist/${g}-contribution-graph-dark.svg" "dist/${g}-neon.svg" \
+              || { echo "::warning::neon restyle failed for $g, publishing the plain version"; \
+                   cp "dist/${g}-contribution-graph-dark.svg" "dist/${g}-neon.svg"; }
+          done
 
       - name: Publish SVGs to the output branch
         uses: crazy-max/ghaction-github-pages@v3.1.0
